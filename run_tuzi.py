@@ -74,7 +74,7 @@ llm_client = OpenAI(
     api_key=config.OPENROUTER_API_KEY,
 )
 
-ACTIVE_MODEL = "nousresearch/hermes-3-llama-3.1-70b"
+ACTIVE_MODEL = "deepseek/deepseek-chat-v3-0324"
 class QuietHTTPHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=BASE_DIR, **kwargs)
@@ -375,7 +375,7 @@ class ElevenLabsTTSEngine:
         try:
             response = self.client.text_to_speech.convert(
                 voice_id=self.voice_id,
-                model_id="eleven_v4_turbo",
+                model_id="eleven_v4",
                 text=text
             )
             audio_bytes = b"".join(response)
