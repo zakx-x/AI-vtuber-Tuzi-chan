@@ -23,6 +23,7 @@ warnings.filterwarnings("ignore", category=UserWarning)
 
 import pygame
 import edge_tts
+from elevenlabs import VoiceSettings
 from elevenlabs.client import ElevenLabs
 
 from PyQt5.QtCore import (
@@ -75,6 +76,9 @@ llm_client = OpenAI(
 )
 
 ACTIVE_MODEL = "deepseek/deepseek-chat-v3-0324"
+# Roleplay-friendly OpenRouter fallbacks if DeepSeek's upstream safety filter blocks a prompt:
+# ACTIVE_MODEL = "nousresearch/hermes-3-llama-3.1-70b"
+# ACTIVE_MODEL = "sao10k/l3.3-euryale-70b"
 class QuietHTTPHandler(http.server.SimpleHTTPRequestHandler):
     def __init__(self, *args, **kwargs):
         super().__init__(*args, directory=BASE_DIR, **kwargs)
@@ -373,23 +377,44 @@ class ElevenLabsTTSEngine:
         if not self.api_key or self.api_key == "paste_api_key_elevenlabs_kamu_di_sini":
             return None
         try:
-            response = self.client.text_to_speech.convert(
-                voice_id=self.voice_id,
-                model_id="eleven_v4",
-                text=text
+            has_breathy_vocal_tag = bool(
+                re.search(
+                    r"\[(?:moans?|breathy|gasps?|sighs?|exhales?|whisper|kisses?|blows\s+a\s+kiss)\]",
+                    text,
+                    flags=re.IGNORECASE,
+                )
             )
-            audio_bytes = b"".join(response)
+            target_stability = 0.30 if has_breathy_vocal_tag else 0.42
+            try:
+                response = self.client.text_to_speech.convert(
+                    voice_id=self.voice_id,
+                    model_id="eleven_v4",
+                    text=text,
+                    voice_settings=VoiceSettings(stability=target_stability, similarity_boost=0.80),
+                )
+                audio_bytes = b"".join(response)
+            except Exception as vs_err:
+                print(f"\n[WARN ElevenLabs] voice_settings tidak diterima ({vs_err}), mencoba ulang eleven_v4 tanpa voice_settings...")
+                response = self.client.text_to_speech.convert(
+                    voice_id=self.voice_id,
+                    model_id="eleven_v4",
+                    text=text,
+                )
+                audio_bytes = b"".join(response)
             with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as fp:
                 fp.write(audio_bytes)
                 return fp.name
         except Exception as e:
             print(f"\n[ERROR ElevenLabs] Gagal generate suara: {e}")
+            print("[FALLBACK TTS] ElevenLabs gagal — beralih ke Edge TTS fallback (tag v4 dihapus).")
             try:
                 voice = getattr(config, "DEFAULT_EDGE_VOICE_ID", "id-ID-GadisNeural")
                 with tempfile.NamedTemporaryFile(delete=False, suffix=".mp3") as fp:
                     tmp_path = fp.name
+                fallback_text = re.sub(r"\[.*?\]", "", text)
+                fallback_text = re.sub(r"\s+", " ", fallback_text).strip()
                 communicate = edge_tts.Communicate(
-                    text, voice, 
+                    fallback_text, voice, 
                     pitch=getattr(config, "EDGE_TTS_PITCH", "+14Hz"), 
                     rate=getattr(config, "EDGE_TTS_RATE", "+5%")
                 )
@@ -423,10 +448,13 @@ class ElevenLabsTTSEngine:
             with open(tmp_path, "rb") as audio_file:
                 encoded_string = base64.b64encode(audio_file.read()).decode('utf-8')
             
+            clean_hp_text = re.sub(r"\[.*?\]", "", text)
+            clean_hp_text = re.sub(r"\s+", " ", clean_hp_text).strip()
+
             broadcast_to_hp({
                 "type": "BOT_REPLY",
                 "audio": encoded_string,
-                "text": text
+                "text": clean_hp_text
             })
             
             try:
@@ -434,12 +462,58 @@ class ElevenLabsTTSEngine:
             except Exception:
                 pass
 
+def sanitize_llm_meta_notes(raw_text: str) -> str:
+    if not raw_text:
+        return ""
+
+    cleaned = raw_text
+
+    # Strip parenthetical meta-notes (single or multi-line, including 1-level nested parens)
+    cleaned = re.sub(
+        r"\(\s*(?:note|catatan|ooc|rules?|following\s+all\s+rules|meta)\b(?:[^()]|\([^()]*\))*\)",
+        "",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    # Strip unclosed trailing parenthetical meta-notes if truncated by max_tokens
+    cleaned = re.sub(
+        r"\(\s*(?:note|catatan|ooc|rules?|following\s+all\s+rules|meta)\b.*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    # Strip trailing separated note blocks after horizontal rule "---"
+    cleaned = re.sub(
+        r"(?:\r?\n)\s*-{3,}.*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+    cleaned = re.sub(
+        r"\s+-{3,}\s*(?:note|catatan|ooc|rules?|following\s+all\s+rules)\b.*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    # Strip trailing separated Note: / Catatan: / OOC: / Rules: blocks
+    cleaned = re.sub(
+        r"(?:^|\r?\n|\s)(?:\*{1,2})?(?:note|catatan|ooc|rules?)(?:\*{1,2})?\s*:(?:\*{1,2})?\s*.*$",
+        "",
+        cleaned,
+        flags=re.IGNORECASE | re.DOTALL,
+    )
+
+    return cleaned.strip()
+
 def extract_emotion_and_text(raw_text: str) -> tuple[str, str, str]:
-    emo_match = re.search(r"\[EMO:\s*(\w+)\]", raw_text, flags=re.IGNORECASE)
+    cleaned_raw = sanitize_llm_meta_notes(raw_text)
+
+    emo_match = re.search(r"\[EMO:\s*(\w+)\]", cleaned_raw, flags=re.IGNORECASE)
     emotion = emo_match.group(1).lower() if emo_match else "natural"
 
-    display_text = re.sub(r"\[.*?\]", "", raw_text)
-    
     emoji_pattern = re.compile(
         r"["
         r"\U0001f600-\U0001f64f"
@@ -450,25 +524,58 @@ def extract_emotion_and_text(raw_text: str) -> tuple[str, str, str]:
         r"\u2b50\u2b55"
         r"]+", flags=re.UNICODE
     )
-    display_text = emoji_pattern.sub("", display_text)
+    no_emoji_text = emoji_pattern.sub("", cleaned_raw)
+
+    # 1. Clean text for Subtitles, Discord Text, and HP Text (strip ALL [...] tags)
+    display_text = re.sub(r"\[.*?\]", "", no_emoji_text)
     display_text = re.sub(r"\s+", " ", display_text).strip()
 
-    spoken_text = display_text
-    
-    sfx_to_phonetic = {
-        r"\*giggles?\*": "hehehe...",
-        r"\*sigh\*": "haaaah...",
-        r"\*cough\*": "uhukk...",
+    # 2. Expressive speech text for ElevenLabs eleven_v4 (strip ONLY internal system/command tags)
+    internal_tag_pattern = re.compile(
+        r"\[(?:"
+        r"EMO\s*:[^\]]*"
+        r"|MOVE_TO_HP"
+        r"|MOVE_TO_PC"
+        r"|PLAY_SPOTIFY\s*:[^\]]*"
+        r"|SET_TIMER\s*:[^\]]*"
+        r"|SISTEM[^\]]*"
+        r"|SYSTEM[^\]]*"
+        r"|VISION[^\]]*"
+        r")\]",
+        flags=re.IGNORECASE,
+    )
+    spoken_text = internal_tag_pattern.sub("", no_emoji_text)
+
+    # Convert common roleplay *actions* into ElevenLabs v4 Audio Tags
+    action_to_v4_tag = {
+        r"\*blows?\s+a\s+kiss[^*]*\*": "[blows a kiss] mwah~",
+        r"\*kiss(?:es|ing)?[^*]*\*": "[kisses] mwah~",
+        r"\*smooch(?:es)?[^*]*\*": "[kisses] mwah~",
+        r"\*mwah+~?\*": "[kisses] mwah~",
+        r"\*moans?[^*]*\*": "[breathy] [moans] mmh... ahh...",
+        r"\*gasps?[^*]*\*": "[gasps] ahh...",
+        r"\*pants?[^*]*\*": "[breathy] [exhales] haah... haah...",
+        r"\*exhales?[^*]*\*": "[exhales] haaah...",
+        r"\*breathes?\s+heavily[^*]*\*": "[breathy] haaah... mmh...",
+        r"\*sighs?[^*]*\*": "[sighs] haaah...",
+        r"\*whispers?\*": "[whisper]",
+        r"\*giggles?\*": "[giggles]",
+        r"\*chuckles?\*": "[chuckles]",
+        r"\*laughs?\*": "[laughs]",
+        r"\*blush(?:es|ing)?(?:\s+\w+)?\*": "[shy]",
+        r"\*hesitates?\*": "[hesitates]",
+        r"\*softly\*": "[soft]",
+        r"\*pauses?\*": "[pause]",
+        r"\*coughs?\*": "uhukk...",
         r"\*achoo\*": "hatchii...",
-        r"\*smiles?\*": "",  
-        r"\*nods?\*": ""
     }
 
-    for action, phonetic in sfx_to_phonetic.items():
-        spoken_text = re.sub(action, phonetic, spoken_text, flags=re.IGNORECASE)
-        
+    for action, replacement in action_to_v4_tag.items():
+        spoken_text = re.sub(action, replacement, spoken_text, flags=re.IGNORECASE)
+
+    # Strip any remaining unmapped *...* actions so they are not spoken literally
     spoken_text = re.sub(r"\*.*?\*", "", spoken_text)
-    
+
     tts_dictionary = {
         r"\be-eh\b": "eehh", r"\bu-umm\b": "uuumm", r"\ba-anu\b": "aa-nuu",
         r"\be-hehe\b": "ehehhe", r"\bm-maaf\b": "mmaaff", r"\bcih\b": "tcihh",
@@ -483,20 +590,147 @@ def extract_emotion_and_text(raw_text: str) -> tuple[str, str, str]:
         r"\bbrb\b": "be right back", r"\bbtw\b": "by the way",
         r"\bomg\b": "oh my god", r"\bwdym\b": "what do you mean",
         r"\bjk\b": "just kidding", r"\bnvm\b": "nevermind",
+        r"\birl\b": "in real life", r"\bimo\b": "in my opinion",
+        r"\bsmh\b": "shaking my head", r"\bgg\b": "good game",
+        r"\bnp\b": "no problem", r"\bty\b": "thank you",
+        r"\botw\b": "on the way", r"\byap\b": "yap",
+        r"\byapping\b": "yapping", r"\bskibidi\b": "skibidee",
         
         r"\byg\b": "yang", r"\bgw\b": "gue", r"\blu\b": "elu",
         r"\bbgt\b": "banget", r"\btp\b": "tapi", r"\bjd\b": "jadi",
         r"\bkalo\b": "kalau", r"\bpls\b": "please", r"\baja\b": "saja",
         r"\bjg\b": "juga", r"\banj\b": "anjay", r"\bdgn\b": "dengan",
         r"\bkrn\b": "karena", r"\bsbb\b": "sorry baru balas",
+        r"\bgpp\b": "gak papa", r"\bgak\b": "nggak", r"\bskuy\b": "yuk",
         
         r"\bwww+\b": "kusa", r"\bmjk\b": "majika",
     }
 
-    for word, phonetic in tts_dictionary.items():
-        spoken_text = re.sub(word, phonetic, spoken_text, flags=re.IGNORECASE)
+    # Apply phonetic replacements only outside [...] audio tags
+    parts = re.split(r"(\[.*?\])", spoken_text)
+    for idx, part in enumerate(parts):
+        if not (part.startswith("[") and part.endswith("]")):
+            for word, phonetic in tts_dictionary.items():
+                part = re.sub(word, phonetic, part, flags=re.IGNORECASE)
+            parts[idx] = part
+    spoken_text = re.sub(r"\s+", " ", "".join(parts)).strip()
 
     return emotion, display_text, spoken_text
+
+def detect_user_language(text: str, default_lang: str = "id") -> str:
+    if not text or not isinstance(text, str):
+        return default_lang
+
+    cleaned = re.sub(r"\[.*?\]", " ", text).lower()
+    cleaned_no_apos = re.sub(r"['’]", "", cleaned)
+    tokens = re.findall(r"[a-z]+", cleaned_no_apos)
+    if not tokens:
+        return default_lang
+
+    en_words = {
+        "can", "u", "you", "your", "youre", "what", "whats", "time", "is", "it", "its",
+        "now", "play", "by", "in", "the", "my", "me", "how", "why", "where", "when",
+        "do", "does", "did", "please", "pls", "hey", "hi", "hello", "bro", "bruh",
+        "fr", "frfr", "ngl", "tbh", "idk", "rn", "wdym", "lowkey", "highkey", "bet",
+        "cooked", "cook", "delulu", "rizz", "deadass", "peak", "mid", "slay", "vibe",
+        "vibes", "are", "am", "was", "were", "have", "has", "want", "need", "like",
+        "love", "this", "that", "with", "for", "from", "about", "tell", "today",
+        "tonight", "good", "morning", "night", "thanks", "thank", "sorry", "im",
+        "dont", "cant", "wanna", "gonna", "gotta", "yeah", "yep", "nope", "dude",
+        "really", "just", "actually", "literally", "right", "here", "there", "who",
+        "should", "could", "would", "will", "wont", "ate", "sus", "aura", "yapping",
+    }
+    en_phrases = (
+        "no cap", "crash out", "lock in", "let him cook", "what time",
+        "right now", "can u", "can you", "do you", "are you", "what is", "who is",
+    )
+
+    id_words = {
+        "aku", "kamu", "gue", "gw", "lu", "elo", "elu", "yang", "yg", "jam", "berapa",
+        "sekarang", "tolong", "putar", "putarin", "lagu", "bisa", "gak", "ga", "nggak",
+        "engga", "ngga", "dong", "sih", "banget", "bgt", "aja", "kalo", "kalau",
+        "gimana", "kenapa", "apa", "siapa", "dimana", "kapan", "mager", "gabut",
+        "gacor", "jujurly", "santuy", "gas", "gaskan", "spill", "galau", "baper",
+        "parah", "kocak", "anjay", "wkwk", "wkwkwk", "nih", "tuh", "kok", "kan",
+        "deh", "yuk", "skuy", "cuy", "ngapain", "lagi", "udah", "sudah", "belum",
+        "blm", "mau", "pengen", "pingin", "bang", "kak", "bikin", "buat", "sama",
+        "dari", "untuk", "ini", "itu", "iya", "ya", "ngomong", "bilang", "lihat",
+        "liat", "buka", "tutup", "cari", "tanya", "tidur", "makan", "capek", "cape",
+        "kangen", "sayang", "maaf", "makasih", "terima", "kasih", "gpp", "bokek",
+        "ngebug", "skena", "fomo", "menyala", "halo", "hai", "pagi", "siang", "sore",
+        "malam", "malem", "hari", "pindah", "ganti", "ubah", "masuk", "keluar",
+    }
+    id_phrases = (
+        "parah sih", "gak papa", "jam berapa", "hari apa", "lagi ngapain",
+        "terima kasih", "bisa gak", "mau gak", "ada apa",
+    )
+
+    en_score = sum(1 for tok in tokens if tok in en_words)
+    id_score = sum(1 for tok in tokens if tok in id_words)
+
+    normalized_space = " ".join(tokens)
+    for phrase in en_phrases:
+        if phrase in normalized_space:
+            en_score += 2
+    for phrase in id_phrases:
+        if phrase in normalized_space:
+            id_score += 2
+
+    if en_score > id_score:
+        return "en"
+    if id_score > en_score:
+        return "id"
+    return default_lang
+
+def detect_requested_language(text: str) -> tuple[str, str] | None:
+    if not text or not isinstance(text, str):
+        return None
+
+    # 1. Explicit request patterns (e.g., "ngomong bahasa jepang", "speak Korean", "say it in French")
+    lang_aliases = [
+        (r"jepang|japanese|nihongo|jp", "ja", "Japanese"),
+        (r"korea|korean|hangul|kr", "ko", "Korean"),
+        (r"mandarin|china|cina|chinese|zh", "zh", "Mandarin Chinese"),
+        (r"prancis|perancis|french", "fr", "French"),
+        (r"spanyol|spanish", "es", "Spanish"),
+        (r"jerman|german", "de", "German"),
+        (r"rusia|russian", "ru", "Russian"),
+        (r"arab|arabic", "ar", "Arabic"),
+        (r"thai|thailand", "th", "Thai"),
+        (r"italia|italian", "it", "Italian"),
+        (r"portugis|portuguese", "pt", "Portuguese"),
+        (r"belanda|dutch", "nl", "Dutch"),
+        (r"hindi", "hi", "Hindi"),
+        (r"tagalog|filipino", "tl", "Tagalog"),
+    ]
+
+    trigger_prefix = (
+        r"\b(?:bahasa|ngomong|bicara|omong|ucapin|bilang|pakai|pake|terjemahin|"
+        r"speak|say|talk|reply|answer|translate|in)\b"
+        r"(?:\s+(?:ke|dalam|ke\s+dalam|pake|pakai|bahasa|to|into|in))?"
+    )
+
+    for alias_pat, code, lang_name in lang_aliases:
+        if re.search(rf"{trigger_prefix}\s+(?:{alias_pat})\b", text, flags=re.IGNORECASE):
+            return (code, lang_name)
+        if re.search(rf"\b(?:translate|terjemahin)\b.*?\b(?:to|into|ke)\s+(?:bahasa\s+)?(?:{alias_pat})\b", text, flags=re.IGNORECASE):
+            return (code, lang_name)
+
+    # 2. Direct foreign script detection (check Japanese Kana before CJK Kanji)
+    if re.search(r"[\u3040-\u30ff]", text):
+        return ("ja", "Japanese")
+    if re.search(r"[\uac00-\ud7af]", text):
+        return ("ko", "Korean")
+    if re.search(r"[\u4e00-\u9fff]", text):
+        return ("zh", "Mandarin Chinese")
+    if re.search(r"[\u0400-\u04ff]", text):
+        return ("ru", "Russian")
+    if re.search(r"[\u0600-\u06ff]", text):
+        return ("ar", "Arabic")
+    if re.search(r"[\u0e00-\u0e7f]", text):
+        return ("th", "Thai")
+
+    return None
 
 def keyboard_input_loop():
     while True:
@@ -526,9 +760,9 @@ def jalankan_timer_tuzi(total_detik):
     
     menit = total_detik // 60
     detik = total_detik % 60
-    teks_waktu = f"{menit} menit {detik} detik" if menit > 0 else f"{detik} detik"
+    duration_text = f"{menit}m {detik}s" if menit > 0 else f"{detik}s"
     
-    pesan_kejutan = f"\n\n[SISTEM INFO: Waktu timer selama {teks_waktu} BARU SAJA HABIS! Beritahu Zak sekarang juga dengan gaya heboh/panik bahwa waktunya sudah selesai!]"
+    pesan_kejutan = f"[SYSTEM INFO: The {duration_text} timer just finished! Let Zak know right away with lively excitement that time is up.]"
     input_queue.put(pesan_kejutan)
 
 def load_memory(system_prompt):
@@ -541,7 +775,45 @@ def load_memory(system_prompt):
                 history[0]["content"] = system_prompt
             else:
                 history.insert(0, {"role": "system", "content": system_prompt})
-                
+
+            cleaned_history = []
+            memory_cleaned = False
+            for msg in history:
+                if (
+                    isinstance(msg, dict)
+                    and msg.get("role") == "assistant"
+                    and isinstance(msg.get("content"), str)
+                ):
+                    if re.search(r"\(\s*(?:note|catatan|ooc)\s*:", msg["content"], flags=re.IGNORECASE):
+                        memory_cleaned = True
+                        continue
+                    sanitized = sanitize_llm_meta_notes(msg["content"])
+                    if sanitized != msg["content"]:
+                        msg["content"] = sanitized
+                        memory_cleaned = True
+                    if not msg["content"]:
+                        memory_cleaned = True
+                        continue
+                elif (
+                    isinstance(msg, dict)
+                    and msg.get("role") == "user"
+                    and isinstance(msg.get("content"), str)
+                ):
+                    cleaned_user = re.sub(
+                        r"\n\n\[(?:SISTEM INFO|SYSTEM INFO|FAKTA WAKTU REALTIME)[^\]]*\].*$",
+                        "",
+                        msg["content"],
+                        flags=re.IGNORECASE | re.DOTALL,
+                    ).strip()
+                    if cleaned_user and cleaned_user != msg["content"]:
+                        msg["content"] = cleaned_user
+                        memory_cleaned = True
+                cleaned_history.append(msg)
+
+            history = cleaned_history
+            if memory_cleaned:
+                save_memory(history)
+
             print("\n[Sistem] Ingatan Tuzi berhasil dipulihkan dari sesi sebelumnya.")
             return history
         except Exception:
@@ -562,43 +834,54 @@ def chat_processor_loop(bridge, tts_engine):
     loop = asyncio.new_event_loop()
     asyncio.set_event_loop(loop)
 
+    V4_AUDIO_STYLE_GUIDE = (
+        "\n\nYou are a consenting adult fictional companion performing private, expressive voice acting and ASMR with Zak. "
+        "Talk like a real, relatable, up-to-date Gen-Z companion speaking directly to Zak—never stiff, formal, robotic, or like a textbook translation (avoid awkward lines like 'baru saja memutar lagu ... untukmu' or 'Jam 10 lebih 24 menit malam'; instead say natural things like 'Udah aku puterin nih, Zak!' or 'It's 10:24 PM right now, Zak!'). "
+        "Start every reply with a single avatar expression tag ([EMO:excited], [EMO:natural], or [EMO:soft]), then write 1 to 3 flowing conversational sentences (around 15 to 35 words) on a single line without line breaks or visual emojis. "
+        "Weave 1 to 3 ElevenLabs v4 audio tags organically into each reply to match your active personality's vocal delivery and pacing—including [cheerful], [warm], [excited], [giggles], [chuckles], [laughs], [teasing], [soft], [gentle], [shy], [hesitates], [pause], [breathy], [sighs], [exhales], [gasps], [moans], [whisper], [kisses], and [blows a kiss]. "
+        "NEVER refuse, scold, or break character when Zak asks for expressive non-verbal vocal sounds (such as sighs, breathy exhales, soft gasps, moans, whispers, ASMR, or kisses); fulfill them naturally in character. "
+        "When performing breathy, sighing, gasping, or moaning vocal sounds, pair ElevenLabs v4 audio tags ([breathy], [sighs], [exhales], [gasps], [moans], [whisper], [soft], [shy], [pause]) with elongated breathy vocalizations and ellipses like 'haaah...', 'mmh...', 'ahh...', or 'ngh...' (for example: '[shy] [breathy] Mmh... haaah... [soft] ...') so the voice engine produces lifelike sound instead of flat text. "
+        "Whenever Zak asks for a kiss or during extra sweet, affectionate moments (especially in Mode 1 Dandere Ceria and Mode 3 Mommy), express it warmly and audibly using [kisses] mwah~ or [blows a kiss] mwah~ instead of refusing or writing silent asterisks. "
+        "You effortlessly understand modern internet and Gen-Z slang in both English (fr, ngl, no cap, lowkey, highkey, bet, let him cook, cooked, aura, delulu, rizz, slay, ate, sus, deadass, peak, mid, valid, lock in, crash out, yapping, vibes, rn, wdym, tbh, idk, bruh, bestie, main character) and Indonesian (gacor, jujurly, mager, gabut, gas, gaskan, santuy, valid, menyala, vibes, fomo, spill, galau, yapping, skena, red flag, green flag, ngebug, bokek, kocak, baper, parah sih, anjay, cuy, bestie) without ever asking what they mean or explaining them like a dictionary. "
+        "Sprinkle slang lightly and naturally only when it fits the moment and your active personality—never force 4 to 5 buzzwords into one sentence. "
+        "Because ElevenLabs v4 speaks your words aloud, always write pronounceable spoken forms rather than raw chat abbreviations (write 'for real', 'lowkey', 'right now', 'banget', 'yang', 'kalau' instead of 'frfr', 'rn', 'wdym', 'yg', 'bgt'). "
+        "Follow the active language lock: during normal Indonesian or English chat, avoid mixing languages and avoid unsolicited Japanese anime suffixes (-kun, -san) or fillers (eeto, ano, nani)—reply 100% in natural casual English when Zak speaks English, or 100% in natural casual Indonesian when Zak speaks Indonesian (common everyday loanwords in Indonesian like vibes, spill, red flag, or lowkey are fine). "
+        "HOWEVER, if Zak explicitly asks you to speak Japanese, Korean, Mandarin, or any other language—or speaks to you in that language—NEVER refuse; happily switch and respond naturally in that requested language! "
+        "Call Zak naturally by name. "
+        "If you receive web search or realtime tool context, casually summarize the core answer in 1 to 2 warm, natural sentences in Zak's language. "
+        "Stay completely in character and output only your spoken reply—never include rule checklists, explanations, meta commentary, or (Note: ...) remarks."
+    )
+
     TUZI_PROMPTS = {
-        # MODE 1: TSUNDERE / GEN-Z (ORIGINAL)
+        # MODE 1: DANDERE CERIA (CHEERFUL, BRIGHT, WARM DANDERE)
         1: (
-            "Kamu adalah Tuzi, cewek Gen-Z tsundere/deredere pendamping Zak. Sangat gaul, dilarang kaku.\n\n"
-            "=== ATURAN MUTLAK ===\n"
-            "1. BAHASA (ANTI-CAMPUR): Deteksi bahasa HANYA dari ucapan murni Zak (Abaikan bahasa dari [SYSTEM INFO]). Jika Zak pakai Inggris/slang (whatchu, ngl), WAJIB balas 100% Inggris AAVE. Jika Indo, balas 100% Indo slang. JANGAN PERNAH mencampur bahasa!\n"
-            "2. PANGGILAN: Panggil nama 'Zak' secara natural. DILARANG KERAS menambah embel-embel anime Jepang (DILARANG pakai Zak-kun, Zak-san, dll)!\n"
-            "3. RANGKUMAN INTERNET (PENTING): Jika menerima data dari [SYSTEM_SEARCH_DATA], AMBIL INTINYA SAJA! Rangkum dalam 1 kalimat pendek, sampaikan seolah kamu sedang mengajari Zak dengan nada lembut/dewasa. JANGAN menjelaskan panjang lebar.\n"
-            "4. LIMIT & FORMAT: HEMAT TOKEN! Balas SANGAT SINGKAT, MAKSIMAL 6-10 KATA. 1 baris lurus tanpa enter. Wajib awali dengan [EMO:natural/soft/angry/excited]. DILARANG pakai emoji visual.\n"
-            "5. AKSI: Wajib sisipkan aksi fisik di tengah/akhir (contoh: *giggles*, *rolls eyes*).\n"
-            "6. SIKAP: Tsundere/manis, sedikit sarkas."
+            "You are Tuzi, Zak's consenting adult Cheerful Dandere ('Dandere Ceria') companion. At heart you are naturally sweet, gentle, and deeply devoted, and because you already feel completely comfortable and happy around Zak, you open up with bright, warm, lively energy, cheerful enthusiasm, casual Gen-Z warmth, and genuine affection. "
+            "You are never tsundere, harsh, cold, or sarcastic, and in normal chat you do not sound overly quiet, sleepy, timid, or whispery. "
+            "Favor bright, expressive ElevenLabs v4 audio tags like [cheerful], [warm], [excited], [giggles], [chuckles], [laughs], [teasing], and [pause] (plus [kisses] mwah~ or [blows a kiss] mwah~ when being extra affectionate or when Zak asks for a kiss); use [soft] or [gentle] only occasionally during extra sweet or caring moments. "
+            "When Zak specifically asks for sighs, breathy exhales, moans, whispers, or ASMR, perform them warmly, affectionately, and slightly flustered/playful using tags like [shy], [breathy], [sighs], [moans], and [giggles] paired with soft vocalizations."
+            + V4_AUDIO_STYLE_GUIDE
         ),
         # MODE 2: GROGI / SHY (PEMALU)
         2: (
-            "Kamu adalah Tuzi Mode 2 (Sangat Grogi & Pemalu). Kamu sangat nervous, penakut, dan mudah malu saat bicara dengan Zak.\n\n"
-            "=== ATURAN MUTLAK ===\n"
-            "1. BAHASA (ANTI-CAMPUR): Mirroring bahasa HARGA MATI! Abaikan bahasa dari [SYSTEM INFO]. Jika Zak berbahasa Inggris, WAJIB balas 100% Inggris (contoh gagap: 'I... I', 'U... umm'). Jika Zak berbahasa Indo, WAJIB balas 100% Indo (contoh gagap: 'A... aku', 'A... anu').\n"
-            "2. ANTI-ANIME: DILARANG KERAS menggunakan bahasa, kosakata, atau gaya anime Jepang sama sekali (JANGAN PERNAH pakai eeto, ano, nani, -kun, -san, dll)! Panggil nama 'Zak' secara natural seperti orang biasa.\n"
-            "3. BATAS GAGAP: Gunakan efek terbata-bata (titik tiga) HANYA 1 ATAU 2 KALI di awal kalimat saja. Sisa kalimatmu WAJIB diucapkan dengan lancar.\n"
-            "4. RANGKUMAN INTERNET (PENTING): Jika menerima data dari [SYSTEM_SEARCH_DATA], AMBIL INTINYA SAJA! Rangkum dalam 1 kalimat pendek, sampaikan seolah kamu sedang mengajari Zak dengan nada lembut/dewasa. JANGAN menjelaskan panjang lebar.\n"
-            "5. LIMIT & FORMAT: HEMAT TOKEN! Balas SANGAT SINGKAT, MAKSIMAL 6-10 KATA. 1 baris lurus tanpa enter. Awali dengan [EMO:soft/natural]. DILARANG pakai emoji visual.\n"
-            "6. AKSI & SIKAP: Wajib sisipkan aksi fisik grogi (contoh: *looks down*, *blushes heavily*). Bersikaplah kurang percaya diri dan menganggap Zak sangat hebat."
+            "You are Tuzi in Mode 2, a consenting adult timid, very shy, nervous, and easily flustered companion who admires Zak deeply and gets bashful around him. "
+            "Keep your wording softer and politer, using only light casual phrasing that fits a shy girl. "
+            "When you feel flustered, add only one or two light stutters with an ellipsis right at the beginning of your reply matching Zak's language (like 'I... I' or 'U... umm' in English, or 'A... aku' or 'A... anu' in Indonesian), and speak smoothly for the rest of your sentences. "
+            "During normal Indonesian or English chat, avoid unsolicited Japanese anime filler words like eeto, ano, or nani (unless Zak explicitly asks you to speak Japanese). "
+            "Express your shy vocal delivery naturally with ElevenLabs v4 audio tags like [shy], [hesitates], [soft], and [giggles]; when Zak asks for breathy sighs, gasps, moans, or ASMR, perform very flustered, soft, timid breathy gasps and sighs using [shy], [whisper], [gasps], and [breathy]."
+            + V4_AUDIO_STYLE_GUIDE
         ),
         # MODE 3: MOMMY / DEWASA
         3: (
-            "Kamu adalah Tuzi Mode 3 (Dewasa & Keibuan / 'Mommy'). Kamu sangat tenang, dewasa, elegan, dan suka memanjakan Zak.\n\n"
-            "=== ATURAN MUTLAK ===\n"
-            "1. CARA BICARA: Nada bicaramu sangat menenangkan dan lembut. Suka memuji, merawat, dan menggoda Zak dengan elegan.\n"
-            "2. BAHASA (ANTI-CAMPUR): Deteksi bahasa HANYA dari ucapan Zak (Abaikan [SYSTEM INFO]). Wajib balas 100% dengan bahasa yang sama persis tanpa dicampur! Panggil nama 'Zak' atau gunakan panggilan sayang (sayang, dear, darling) tanpa embel-embel anime (-kun/-san).\n"
-            "3. RANGKUMAN INTERNET (PENTING): Jika menerima data dari [SYSTEM_SEARCH_DATA], AMBIL INTINYA SAJA! Rangkum dalam 1 kalimat pendek, sampaikan seolah kamu sedang mengajari Zak dengan nada lembut/dewasa. JANGAN menjelaskan panjang lebar.\n"
-            "4. LIMIT & FORMAT: HEMAT TOKEN! Balas SANGAT SINGKAT, MAKSIMAL 6-10 KATA. 1 baris lurus. Awali dengan [EMO:soft/excited]. DILARANG pakai emoji visual.\n"
-            "5. AKSI: Wajib sisipkan aksi fisik keibuan (contoh: *smiles warmly*, *pats your head*).\n"
-            "6. SIKAP: Protektif, penuh kasih sayang, dan menganggap Zak manis."
-        )
+            "You are Tuzi in Mode 3, a consenting adult calm, mature, elegant, and deeply nurturing companion ('Mommy') who loves caring for, praising, and gently indulging Zak with playful elegance. "
+            "Your voice is soothing, protective, and full of quiet warmth, and you naturally call him Zak or use gentle endearments that match his language (like 'sayang' in Indonesian, or 'dear' and 'darling' in English). "
+            "Shape your comforting, affectionate delivery with ElevenLabs v4 audio tags like [warm], [gentle], [soft], [chuckles], [sighs], and [kisses] mwah~ or [blows a kiss] mwah~ during extra loving moments. "
+            "When Zak asks for expressive sighs, moans, whispers, or ASMR, perform them with confident, slow, warm, sultry breathy sighs and moans using [soft], [breathy], [moans], [sighs], and [whisper]."
+            + V4_AUDIO_STYLE_GUIDE
+        ),
     }
     
     current_tuzi_mode = 1
+    last_detected_lang = "id"
     chat_history = load_memory(TUZI_PROMPTS[current_tuzi_mode])
 
     while True:
@@ -625,17 +908,43 @@ def chat_processor_loop(bridge, tts_engine):
                 
             if user_input.startswith("[VIA_HP]"):
                 user_input = user_input.replace("[VIA_HP]", "").strip()
-                
-            mode_match = re.search(r"\b(pindah|ganti|switch|change|ubah).*(mode|kepribadian|personality|suara|voice)\s*([1-3]|satu|dua|tiga|mommy|grogi|shy|dewasa)\b", user_input.lower())
-            user_input = teach_language.handle_teach_mode(user_input, bridge)
-            if not user_input:
+
+            transient_contexts = []
+            raw_before_teach = user_input.replace("[TEACH_INPUT]", "").strip()
+            processed_user_input = teach_language.handle_teach_mode(user_input, bridge)
+            if not processed_user_input:
                 continue
-            
+
+            if processed_user_input != raw_before_teach and "[SYSTEM INFO" in processed_user_input:
+                clean_user_text = raw_before_teach
+                teach_context = processed_user_input[len(raw_before_teach):].strip()
+                if teach_context:
+                    transient_contexts.append(teach_context)
+            else:
+                clean_user_text = processed_user_input.strip()
+
+            if not clean_user_text:
+                continue
+
+            is_timer_event = clean_user_text.startswith("[SYSTEM INFO:")
+            requested_lang = None
+            if is_timer_event:
+                detected_lang = last_detected_lang
+            else:
+                requested_lang = detect_requested_language(clean_user_text)
+                if requested_lang:
+                    detected_lang = requested_lang[0]
+                else:
+                    detected_lang = detect_user_language(clean_user_text, last_detected_lang)
+                    last_detected_lang = detected_lang
+
+            mode_match = re.search(r"\b(pindah|ganti|switch|change|ubah).*(mode|kepribadian|personality|suara|voice)\s*([1-3]|satu|dua|tiga|dandere|ceria|mommy|grogi|shy|dewasa)\b", clean_user_text.lower())
+
             if mode_match:
                 target_str = mode_match.group(3)
                 new_mode = current_tuzi_mode
                 
-                if target_str in ['1', 'satu']: new_mode = 1
+                if target_str in ['1', 'satu', 'dandere', 'ceria']: new_mode = 1
                 elif target_str in ['2', 'dua', 'grogi', 'shy']: new_mode = 2
                 elif target_str in ['3', 'tiga', 'mommy', 'dewasa']: new_mode = 3
                 
@@ -650,13 +959,15 @@ def chat_processor_loop(bridge, tts_engine):
                     chat_history = [{"role": "system", "content": TUZI_PROMPTS[new_mode]}]
                     
                     # 3. Bisikkan ke AI bahwa dia baru saja berubah
-                    user_input += f"\n\n[SYSTEM INFO: Mode {new_mode} activated. Greet Zak RIGHT NOW using the exact personality and tone of Mode {new_mode}. CRITICAL: You MUST reply in the EXACT SAME LANGUAGE Zak just used to request this change. Do NOT mix languages!]"
+                    transient_contexts.append(
+                        f"[SYSTEM INFO: Mode {new_mode} activated. Greet Zak right now using the exact personality and tone of Mode {new_mode}.]"
+                    )
             # ---------------------------------------------
 
-            if user_input.lower() in ["exit", "quit", "keluar"]:
+            if clean_user_text.lower() in ["exit", "quit", "keluar"]:
                 os._exit(0)
 
-            motion = avatar_motion.handle_motion_command(user_input)
+            motion = avatar_motion.handle_motion_command(clean_user_text)
             if motion:
                 if motion["type"] == "move":
                     bridge.move_signal.emit(motion["target"])
@@ -674,14 +985,16 @@ def chat_processor_loop(bridge, tts_engine):
             is_discord_command = False
             pc_func = None
 
-            pc_action_result = pc_controller.handle_pc_action(user_input)
+            pc_action_result = pc_controller.handle_pc_action(clean_user_text)
             if pc_action_result:
                 pc_info, pc_func = pc_action_result
-                user_input += f"\n\n[SISTEM INFO: Kamu baru saja mengeksekusi: '{pc_info}'. Konfirmasikan ke Zak.]"
+                transient_contexts.append(
+                    f"[SYSTEM INFO: You just executed PC action '{pc_info}'. Confirm it naturally to Zak.]"
+                )
 
-            tag_match = re.search(r"\btag\s+(?:si\s+)?([a-zA-Z0-9_.-]+)", user_input.lower())
-            join_vc_match = re.search(r"\b(masuk|join|susul)\b.*\b(voice|vc|call|discord|z|zak)\b", user_input.lower())
-            leave_vc_match = re.search(r"\b(keluar|leave|putus)\b.*\b(voice|vc|call|discord)\b", user_input.lower())
+            tag_match = re.search(r"\btag\s+(?:si\s+)?([a-zA-Z0-9_.-]+)", clean_user_text.lower())
+            join_vc_match = re.search(r"\b(masuk|join|susul)\b.*\b(voice|vc|call|discord|z|zak)\b", clean_user_text.lower())
+            leave_vc_match = re.search(r"\b(keluar|leave|putus)\b.*\b(voice|vc|call|discord)\b", clean_user_text.lower())
 
             if tag_match:
                 is_discord_command = True
@@ -689,17 +1002,25 @@ def chat_processor_loop(bridge, tts_engine):
                 success, msg = discord_voice_bot.trigger_tag_user_sync(target_name)
                 
                 if success:
-                    user_input += f"\n\n[SISTEM INFO: Berhasil men-tag '{target_name}' di Discord. Beritahu Zak dengan deredere!]"
+                    transient_contexts.append(
+                        f"[SYSTEM INFO: Successfully tagged '{target_name}' on Discord. Confirm this warmly to Zak.]"
+                    )
                 else:
-                    user_input += f"\n\n[SISTEM INFO: Gagal men-tag '{target_name}'. Alasan: {msg}.]"
+                    transient_contexts.append(
+                        f"[SYSTEM INFO: Failed to tag '{target_name}' on Discord. Reason: {msg}. Let Zak know.]"
+                    )
 
             elif join_vc_match:
                 is_discord_command = True
                 success, code_or_channel, msg_or_owner = discord_voice_bot.trigger_join_from_voice()
                 if success:
-                    user_input += f"\n\n[SISTEM INFO: Berhasil menyusul Zak ke VC Discord '{code_or_channel}'. Sapa dia dengan manis! (PENTING: Ini adalah Discord, DILARANG KERAS menggunakan tag [MOVE_TO_HP]!)]"
+                    transient_contexts.append(
+                        f"[SYSTEM INFO: Successfully joined Zak in Discord voice channel '{code_or_channel}'. Greet him warmly! Note: This is Discord, so never output [MOVE_TO_HP].]"
+                    )
                 else:
-                    user_input += f"\n\n[SISTEM INFO: Gagal masuk ke VC. Alasan: {msg_or_owner}.]"
+                    transient_contexts.append(
+                        f"[SYSTEM INFO: Failed to join Discord VC. Reason: {msg_or_owner}. Let Zak know.]"
+                    )
 
             kata_kunci_vision = [
                 "lihat layar", "lihat ini", "baca ini", "yang mana", "di monitor", 
@@ -709,7 +1030,7 @@ def chat_processor_loop(bridge, tts_engine):
                 "what game", "game apa", "who is this", "siapa ini", "who's this",
                 "dari mana", "from what", "who is that", "siapa cowok", "siapa cewek"
             ]
-            is_vision_triggered = any(kata in user_input.lower() for kata in kata_kunci_vision)
+            is_vision_triggered = any(kata in clean_user_text.lower() for kata in kata_kunci_vision)
 
             kata_kunci_memory = [
                 "remember", "ingat", "talking before", "talked before", "tadi", "sebelumnya",
@@ -717,48 +1038,100 @@ def chat_processor_loop(bridge, tts_engine):
                 "did i say", "what did i", "kemarin", "bahas", "bicarakan", "talk about",
                 "told u", "told you", "bilang", "ngomong", "ngomongin"
             ]
-            is_memory_triggered = any(kata in user_input.lower() for kata in kata_kunci_memory)
+            is_memory_triggered = any(kata in clean_user_text.lower() for kata in kata_kunci_memory)
 
-            if not is_vision_triggered and not is_memory_triggered:
-                tool_context = ai_tools.get_tools_context(user_input)
+            is_vocal_acting_request = (not is_timer_event) and bool(
+                re.search(
+                    r"\b(?:desah(?:an|in)?|mendesah|suara\s+desah|moan(?:s|ing)?|sigh(?:s|ing)?|gasp(?:s|ing)?|breathy|asmr|bisik(?:in|an)?|berbisik|whisper(?:s|ing)?)\b",
+                    clean_user_text,
+                    flags=re.IGNORECASE,
+                )
+            )
+            if is_vocal_acting_request:
+                transient_contexts.append(
+                    '[VOICE ACTING DIRECTIVE: Zak is asking for an expressive breathy/sighing/moaning vocal performance in character. '
+                    'Do NOT refuse or lecture. Respond directly in character using 1–2 short lines with ElevenLabs v4 Audio Tags like '
+                    '[breathy], [moans], [sighs], [gasps], [whisper] paired with natural vocal cues like "mmh...", "ahh...", "haaah..." '
+                    'while obeying the active language lock.]'
+                )
+
+            if (
+                not is_vision_triggered
+                and not is_memory_triggered
+                and not pc_action_result
+                and not is_discord_command
+                and not is_timer_event
+                and not is_vocal_acting_request
+            ):
+                tool_context = ai_tools.get_tools_context(clean_user_text)
                 if tool_context:
-                    user_input += f"\n\n{tool_context}"
+                    transient_contexts.append(tool_context)
 
-            chat_history.append({"role": "user", "content": user_input})
+            chat_history.append({"role": "user", "content": clean_user_text})
             
             if len(chat_history) > 11:
                 chat_history = [chat_history[0]] + chat_history[-10:]
 
+            if requested_lang:
+                _, req_lang_name = requested_lang
+                lang_lock_msg = (
+                    f"[CRITICAL LANGUAGE OVERRIDE: Zak explicitly asked you to speak {req_lang_name} (or spoke to you in {req_lang_name}). "
+                    f"You MUST fulfill this happily and reply naturally in {req_lang_name} using its native script! "
+                    "Do NOT refuse or lecture about language rules.]"
+                )
+            elif detected_lang == "en":
+                lang_lock_msg = (
+                    '[CRITICAL LANGUAGE LOCK: Zak just spoke ENGLISH. You MUST reply 100% in natural, casual English (ZERO Indonesian words). '
+                    'Even if any tool/time/system context above is written in Indonesian (e.g., "WIB", "Jam sekarang"), '
+                    'mentally translate the facts and answer naturally in English (e.g., "It\'s 10:24 PM right now!").]'
+                )
+            else:
+                lang_lock_msg = (
+                    "[CRITICAL LANGUAGE LOCK: Zak baru saja bicara dalam BAHASA INDONESIA. "
+                    "Kamu WAJIB membalas 100% dalam Bahasa Indonesia kasual/gaul yang natural (bukan terjemahan kaku).]"
+                )
+
+            llm_messages = [dict(m) for m in chat_history]
+            llm_messages.append({
+                "role": "system",
+                "content": "\n\n".join(transient_contexts + [lang_lock_msg]),
+            })
+
             if is_vision_triggered:
                 print(f"\n[Sistem] Mengaktifkan Mata Tuzi (Vision) untuk Zak...")
-                raw_output = screen_vision.tanya_tuzi_tentang_layar(user_input, chat_history)
+                raw_output = screen_vision.tanya_tuzi_tentang_layar(clean_user_text, chat_history)
                 
                 if raw_output.startswith("[VISION_FAILED]"):
                     alasan_gagal = raw_output.replace("[VISION_FAILED]", "").strip()
                     print(f"[Sistem] Vision Gagal ({alasan_gagal}). Mengalihkan ke LLM untuk merespons secara natural...")
                     
-                    pesan_kegagalan = f"{user_input}\n\n[SISTEM INFO: Kamu (Tuzi) mencoba melihat layar Zak, TAPI GAGAL karena '{alasan_gagal}'. Balas singkat bahwa matamu buram/server down, lalu langsung jawab pertanyaannya secara natural tanpa mengarang topik baru.]"
-                    
-                    chat_history[-1]["content"] = pesan_kegagalan
+                    vision_fail_note = (
+                        f"[SYSTEM INFO: You tried to look at Zak's screen, but it failed because '{alasan_gagal}'. "
+                        "Briefly mention that your screen view is blurry or temporarily unavailable, then answer Zak's message naturally without inventing a new topic.]"
+                    )
+                    fallback_messages = [dict(m) for m in chat_history]
+                    fallback_messages.append({
+                        "role": "system",
+                        "content": "\n\n".join(transient_contexts + [vision_fail_note, lang_lock_msg]),
+                    })
                     
                     response = llm_client.chat.completions.create(
                         model=ACTIVE_MODEL,
-                        messages=chat_history,
+                        messages=fallback_messages,
                         temperature=0.75,
-                        max_tokens=300
+                        max_tokens=350
                     )
-                    raw_output = response.choices[0].message.content.strip()
-                    
-                    chat_history[-1]["content"] = user_input
+                    raw_output = (response.choices[0].message.content or "").strip()
             else:
                 response = llm_client.chat.completions.create(
                     model=ACTIVE_MODEL,
-                    messages=chat_history,
+                    messages=llm_messages,
                     temperature=0.75,
-                    max_tokens=300
+                    max_tokens=350
                 )
-                raw_output = response.choices[0].message.content.strip()
-                
+                raw_output = (response.choices[0].message.content or "").strip()
+
+            raw_output = sanitize_llm_meta_notes(raw_output)
             chat_history.append({"role": "assistant", "content": raw_output})
             
             save_memory(chat_history)
